@@ -1,0 +1,149 @@
+mod audio;
+mod config;
+mod hotkey;
+mod state;
+
+use audio::AudioEngine;
+use config::AppConfig;
+use state::AppState;
+use tauri::{Manager, Emitter};
+
+#[tauri::command]
+fn get_config(state: tauri::State<'_, AppState>) -> AppConfig {
+    state.config.lock().clone()
+}
+
+#[tauri::command]
+fn save_config(
+    config: AppConfig,
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<Vec<String>, String> {
+    config.save()?;
+    let mut warnings = Vec::new();
+
+    {
+        let mut cfg = state.config.lock();
+        *cfg = config.clone();
+    }
+
+    // 引擎运行中：同步音量/开关并重新加载音效
+    {
+        let engine = state.engine.lock();
+        if let Some(e) = engine.as_ref() {
+            e.set_mic_volume(config.mic_volume);
+            e.set_clip_volume(config.clip_volume);
+            e.set_mix_enabled(config.mix_enabled);
+            warnings.extend(e.reload_clips(&config));
+        }
+    }
+
+    // 重新注册热键
+    warnings.extend(hotkey::reregister(&app)?);
+    Ok(warnings)
+}
+
+#[tauri::command]
+fn list_devices() -> (Vec<String>, Vec<String>) {
+    audio::list_devices()
+}
+
+#[tauri::command]
+fn validate_hotkey(hotkey: String) -> bool {
+    hotkey::is_valid(&hotkey)
+}
+
+#[tauri::command]
+fn start_engine(state: tauri::State<'_, AppState>) -> Result<Vec<String>, String> {
+    let config = state.config.lock().clone();
+    let warnings = AudioEngine::validate_clips(&config);
+    let engine = AudioEngine::start(&config)?;
+    *state.engine.lock() = Some(engine);
+    Ok(warnings)
+}
+
+#[tauri::command]
+fn stop_engine(state: tauri::State<'_, AppState>) {
+    let mut guard = state.engine.lock();
+    if let Some(engine) = guard.as_ref() {
+        engine.stop_all();
+    }
+    *guard = None;
+}
+
+#[tauri::command]
+fn is_running(state: tauri::State<'_, AppState>) -> bool {
+    state.engine.lock().is_some()
+}
+
+#[tauri::command]
+fn play_clip(id: String, state: tauri::State<'_, AppState>) {
+    let cfg = state.config.lock().clone();
+    if let Some(clip) = cfg.clips.iter().find(|c| c.id == id) {
+        if let Some(e) = state.engine.lock().as_ref() {
+            e.trigger(&clip.id, clip.volume);
+        }
+    }
+}
+
+#[tauri::command]
+fn stop_all(state: tauri::State<'_, AppState>) {
+    if let Some(e) = state.engine.lock().as_ref() {
+        e.stop_all();
+    }
+}
+
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(
+            tauri_plugin_global_shortcut::Builder::new()
+                .with_handler(|app, shortcut, event| {
+                    use tauri_plugin_global_shortcut::ShortcutState;
+                    if event.state() != ShortcutState::Pressed {
+                        return;
+                    }
+                    let state = app.state::<AppState>();
+                    let cfg = state.config.lock();
+                    if let Some(clip) = cfg.clips.iter().find(|c| {
+                        c.hotkey
+                            .parse::<tauri_plugin_global_shortcut::Shortcut>()
+                            .map(|s| s == *shortcut)
+                            .unwrap_or(false)
+                    }) {
+                        let id = clip.id.clone();
+                        let volume = clip.volume;
+                        drop(cfg);
+                        if let Some(e) = state.engine.lock().as_ref() {
+                            e.trigger(&id, volume);
+                            let _ = app.emit("clip-played", &id);
+                        }
+                    }
+                })
+                .build(),
+        )
+        .setup(|app| {
+            let config = AppConfig::load();
+            app.manage(AppState {
+                config: parking_lot::Mutex::new(config),
+                engine: parking_lot::Mutex::new(None),
+            });
+            if let Err(e) = hotkey::reregister(app.handle()) {
+                eprintln!("[yuyin] 热键注册警告: {e}");
+            }
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            get_config,
+            save_config,
+            list_devices,
+            validate_hotkey,
+            start_engine,
+            stop_engine,
+            is_running,
+            play_clip,
+            stop_all,
+        ])
+        .run(tauri::generate_context!())
+        .expect("启动语印音效板失败");
+}

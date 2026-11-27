@@ -1,0 +1,299 @@
+//! cpal 混音引擎：麦克风采集 + 音效叠加 → 输出到虚拟声卡
+use crate::config::{AppConfig, Clip};
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use cpal::{Device, SampleRate, Stream, StreamConfig};
+use parking_lot::Mutex;
+use rodio::Source;
+use std::collections::{HashMap, VecDeque};
+use std::io::BufReader;
+use std::sync::Arc;
+
+const TARGET_RATE: u32 = 48_000;
+const MIC_RING_MAX: usize = 48_000 * 2 * 2; // 约 0.2 秒立体声
+
+struct ActiveClip {
+    samples: Arc<Vec<f32>>,
+    pos: usize,
+    volume: f32,
+}
+
+struct EngineState {
+    mic_ring: VecDeque<f32>,
+    active: Vec<ActiveClip>,
+    clips: HashMap<String, Arc<Vec<f32>>>,
+    mic_volume: f32,
+    clip_volume: f32,
+    mix_enabled: bool,
+}
+
+/// cpal 的 Stream 内部含 *mut ()，不实现 Send。
+/// 我们只在创建它的线程上持有并操作，用 unsafe 包装以满足 Tauri State 要求。
+#[allow(dead_code)]
+struct SendStream(Stream);
+unsafe impl Send for SendStream {}
+
+pub struct AudioEngine {
+    state: Arc<Mutex<EngineState>>,
+    _input: SendStream,
+    _output: SendStream,
+}
+
+/// 列出系统输入/输出设备名
+pub fn list_devices() -> (Vec<String>, Vec<String>) {
+    let host = cpal::default_host();
+    let inputs = host
+        .input_devices()
+        .map(|ds| ds.filter_map(|d| d.name().ok()).collect())
+        .unwrap_or_default();
+    let outputs = host
+        .output_devices()
+        .map(|ds| ds.filter_map(|d| d.name().ok()).collect())
+        .unwrap_or_default();
+    (inputs, outputs)
+}
+
+fn collect_devices(output: bool) -> Vec<Device> {
+    let host = cpal::default_host();
+    let ds = if output {
+        host.output_devices()
+    } else {
+        host.input_devices()
+    };
+    ds.map(|iter| iter.collect()).unwrap_or_default()
+}
+
+fn find_device(name: &str, output: bool) -> Option<Device> {
+    let devices = collect_devices(output);
+    if name.is_empty() {
+        return None;
+    }
+    // 优先精确匹配
+    for d in &devices {
+        if let Ok(n) = d.name() {
+            if n == name {
+                return Some(d.clone());
+            }
+        }
+    }
+    // 再模糊匹配（不区分大小写）
+    let lower = name.to_lowercase();
+    for d in &devices {
+        if let Ok(n) = d.name() {
+            if n.to_lowercase().contains(&lower) {
+                return Some(d.clone());
+            }
+        }
+    }
+    None
+}
+
+/// 把解码后的采样转成 48kHz 立体声交错序列
+fn to_stereo_48k(raw: &[f32], channels: usize, src_rate: u32) -> Vec<f32> {
+    if channels == 0 || src_rate == 0 {
+        return Vec::new();
+    }
+    let ratio = src_rate as f64 / TARGET_RATE as f64;
+    let src_frames = raw.len() / channels;
+    let dst_frames = (src_frames as f64 / ratio).ceil() as usize;
+    let mut out = Vec::with_capacity(dst_frames * 2);
+    for i in 0..dst_frames {
+        let src_frame = ((i as f64) * ratio) as usize;
+        let base = src_frame * channels;
+        if base >= raw.len() {
+            break;
+        }
+        let (l, r) = match channels {
+            1 => (raw[base], raw[base]),
+            2 => (raw[base], raw[base + 1]),
+            _ => {
+                // 简单下混：取前两个声道
+                let r_idx = (base + 1).min(raw.len() - 1);
+                (raw[base], raw[r_idx])
+            }
+        };
+        out.push(l);
+        out.push(r);
+    }
+    out
+}
+
+/// 解码音频文件为内存中的 48kHz 立体声采样
+pub fn decode_clip(path: &str) -> Result<Vec<f32>, String> {
+    let file = std::fs::File::open(path).map_err(|e| format!("打开文件失败: {e}"))?;
+    let decoder = rodio::Decoder::new(BufReader::new(file))
+        .map_err(|e| format!("解码失败（不支持的格式？）: {e}"))?;
+    let channels = decoder.channels() as usize;
+    let sample_rate = decoder.sample_rate();
+    // rodio 0.20 的 Decoder 产出 i16 采样
+    let raw: Vec<f32> = decoder.map(|s| s as f32 / 32768.0).collect();
+    if raw.is_empty() {
+        return Err("音频文件没有采样数据".into());
+    }
+    Ok(to_stereo_48k(&raw, channels, sample_rate))
+}
+
+fn stream_config() -> StreamConfig {
+    StreamConfig {
+        channels: 2,
+        sample_rate: SampleRate(TARGET_RATE),
+        buffer_size: cpal::BufferSize::Default,
+    }
+}
+
+impl AudioEngine {
+    /// 启动引擎：打开麦克风输入流与虚拟声卡输出流
+    pub fn start(config: &AppConfig) -> Result<Self, String> {
+        let host = cpal::default_host();
+
+        let input_dev = if config.mic_device.trim().is_empty() {
+            host.default_input_device()
+                .ok_or_else(|| "没有找到麦克风输入设备".to_string())?
+        } else {
+            find_device(&config.mic_device, false)
+                .ok_or_else(|| format!("找不到麦克风设备: {}", config.mic_device))?
+        };
+
+        let output_dev = find_device(&config.output_device, true).ok_or_else(|| {
+            format!(
+                "找不到输出设备 '{}'。请先安装 VB-CABLE，或在设置里选择正确的输出设备。",
+                config.output_device
+            )
+        })?;
+
+        let in_name = input_dev.name().unwrap_or_default();
+        let out_name = output_dev.name().unwrap_or_default();
+
+        let state = Arc::new(Mutex::new(EngineState {
+            mic_ring: VecDeque::with_capacity(MIC_RING_MAX),
+            active: Vec::new(),
+            clips: HashMap::new(),
+            mic_volume: config.mic_volume,
+            clip_volume: config.clip_volume,
+            mix_enabled: config.mix_enabled,
+        }));
+
+        // 输入回调：麦克风 → 环形缓冲区
+        let s_in = state.clone();
+        let in_cfg = stream_config();
+        let input = input_dev
+            .build_input_stream(
+                &in_cfg,
+                move |data: &[f32], _| {
+                    let mut s = s_in.lock();
+                    for &v in data {
+                        s.mic_ring.push_back(v);
+                    }
+                    while s.mic_ring.len() > MIC_RING_MAX {
+                        s.mic_ring.pop_front();
+                    }
+                },
+                |e| eprintln!("[yuyin] 输入流错误: {e}"),
+                None,
+            )
+            .map_err(|e| format!("打开麦克风 '{}' 失败: {e}", in_name))?;
+
+        // 输出回调：麦克风 + 音效 → 虚拟声卡
+        let s_out = state.clone();
+        let out_cfg = stream_config();
+        let output = output_dev
+            .build_output_stream(
+                &out_cfg,
+                move |data: &mut [f32], _| {
+                    let mut s = s_out.lock();
+                    for frame in data.chunks_mut(2) {
+                        let (ml, mr) = if s.mic_ring.len() >= 2 {
+                            (
+                                s.mic_ring.pop_front().unwrap_or(0.0),
+                                s.mic_ring.pop_front().unwrap_or(0.0),
+                            )
+                        } else {
+                            (0.0, 0.0)
+                        };
+
+                        let mut l = ml * s.mic_volume;
+                        let mut r = mr * s.mic_volume;
+
+                        let clip_volume = s.clip_volume;
+                        if s.mix_enabled && !s.active.is_empty() {
+                            for clip in s.active.iter_mut() {
+                                if clip.pos + 1 < clip.samples.len() {
+                                    l += clip.samples[clip.pos] * clip.volume * clip_volume;
+                                    r += clip.samples[clip.pos + 1] * clip.volume * clip_volume;
+                                    clip.pos += 2;
+                                }
+                            }
+                            s.active.retain(|c| c.pos + 1 < c.samples.len());
+                        }
+
+                        frame[0] = l.clamp(-1.0, 1.0);
+                        if frame.len() > 1 {
+                            frame[1] = r.clamp(-1.0, 1.0);
+                        }
+                    }
+                },
+                |e| eprintln!("[yuyin] 输出流错误: {e}"),
+                None,
+            )
+            .map_err(|e| format!("打开输出设备 '{}' 失败: {e}", out_name))?;
+
+        input.play().map_err(|e| e.to_string())?;
+        output.play().map_err(|e| e.to_string())?;
+
+        let engine = Self {
+            state,
+            _input: SendStream(input),
+            _output: SendStream(output),
+        };
+        engine.reload_clips(config);
+        Ok(engine)
+    }
+
+    /// 重新解码并预加载所有音效到内存
+    pub fn reload_clips(&self, config: &AppConfig) -> Vec<String> {
+        let mut errs = Vec::new();
+        let mut map = HashMap::new();
+        for clip in &config.clips {
+            match decode_clip(&clip.path) {
+                Ok(samples) => {
+                    map.insert(clip.id.clone(), Arc::new(samples));
+                }
+                Err(e) => errs.push(format!("{}: {}", clip.name, e)),
+            }
+        }
+        self.state.lock().clips = map;
+        errs
+    }
+
+    /// 触发一个音效（从热键或界面点击调用）
+    pub fn trigger(&self, id: &str, volume: f32) {
+        let mut s = self.state.lock();
+        if let Some(samples) = s.clips.get(id).cloned() {
+            s.active.push(ActiveClip {
+                samples,
+                pos: 0,
+                volume,
+            });
+        }
+    }
+
+    pub fn stop_all(&self) {
+        self.state.lock().active.clear();
+    }
+
+    pub fn set_mic_volume(&self, v: f32) {
+        self.state.lock().mic_volume = v;
+    }
+
+    pub fn set_clip_volume(&self, v: f32) {
+        self.state.lock().clip_volume = v;
+    }
+
+    pub fn set_mix_enabled(&self, enabled: bool) {
+        self.state.lock().mix_enabled = enabled;
+    }
+
+    /// 校验配置里的音效文件是否都能解码
+    pub fn validate_clips(config: &AppConfig) -> Vec<String> {
+        config.clips.iter().filter_map(|c: &Clip| decode_clip(&c.path).err().map(|e| format!("{}: {}", c.name, e))).collect()
+    }
+}

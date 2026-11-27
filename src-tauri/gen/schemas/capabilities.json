@@ -1,0 +1,1 @@
+{"default":{"identifier":"default","description":"语印音效板所需权限","local":true,"windows":["main"],"permissions":["core:default","core:event:default","dialog:default","global-shortcut:default"]}}

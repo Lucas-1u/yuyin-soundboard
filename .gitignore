@@ -1,0 +1,14 @@
+node_modules/
+dist/
+src-tauri/target/
+.DS_Store
+
+# 第三方驱动包（从官网下载，不入库）
+VBCABLE_Driver_Pack46.zip
+VBCABLE_Driver_Pack46/
+
+# 安装产物
+YuyinSoundboard/
+
+# 本地记忆索引
+.memsearch/
