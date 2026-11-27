@@ -5,7 +5,6 @@ use cpal::{Device, SampleRate, Stream, StreamConfig};
 use parking_lot::Mutex;
 use rodio::Source;
 use std::collections::{HashMap, VecDeque};
-use std::io::BufReader;
 use std::sync::Arc;
 
 const TARGET_RATE: u32 = 48_000;
@@ -127,15 +126,30 @@ fn to_stereo_48k(raw: &[f32], channels: usize, src_rate: u32) -> Vec<f32> {
 /// 解码音频文件为内存中的 48kHz 立体声采样
 pub fn decode_clip(path: &str) -> Result<Vec<f32>, String> {
     let file = std::fs::File::open(path).map_err(|e| format!("打开文件失败: {e}"))?;
-    let decoder = rodio::Decoder::new(BufReader::new(file))
+    let byte_len = file.metadata().map(|m| m.len()).map_err(|e| format!("读取文件信息失败: {e}"))?;
+    // rodio 0.21 用 builder 传入 byte_len 并允许 seek，才能正确解码 moov 在尾部的 M4A。
+    // 直接用 Decoder::new 会因 byte_len=None 无法 seek 而报 "end of stream"/UnrecognizedFormat。
+    let decoder = rodio::decoder::DecoderBuilder::new()
+        .with_data(file)
+        .with_byte_len(byte_len)
+        .with_seekable(true)
+        .build()
         .map_err(|e| format!("解码失败（不支持的格式？）: {e}"))?;
     let channels = decoder.channels() as usize;
     let sample_rate = decoder.sample_rate();
-    // rodio 0.20 的 Decoder 产出 i16 采样
-    let raw: Vec<f32> = decoder.map(|s| s as f32 / 32768.0).collect();
+    // rodio 0.21 的 Sample = f32（已归一化到 [-1,1]），无需再除以 32768
+    let raw: Vec<f32> = decoder.collect();
     if raw.is_empty() {
         return Err("音频文件没有采样数据".into());
     }
+    // 峰值归一化到 1.0：部分 AAC 解码峰值会略超 1.0，先归一化避免叠加麦克风后削波
+    let peak = raw.iter().fold(0.0f32, |a, &b| a.max(b.abs()));
+    let norm = if peak > 1.0 { 1.0 / peak } else { 1.0 };
+    let raw: Vec<f32> = if norm < 1.0 {
+        raw.into_iter().map(|s| s * norm).collect()
+    } else {
+        raw
+    };
     Ok(to_stereo_48k(&raw, channels, sample_rate))
 }
 
@@ -385,5 +399,25 @@ impl AudioEngine {
     /// 校验配置里的音效文件是否都能解码
     pub fn validate_clips(config: &AppConfig) -> Vec<String> {
         config.clips.iter().filter_map(|c: &Clip| decode_clip(&c.path).err().map(|e| format!("{}: {}", c.name, e))).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_real_m4a() {
+        let path = "D:\\Yuyin\\example\\Video Project.m4a";
+        match decode_clip(path) {
+            Ok(samples) => {
+                println!("OK: {} samples ({} ch, {:.2}s)", samples.len(), 2, samples.len() as f64 / 2.0 / TARGET_RATE as f64);
+                assert!(samples.len() > 100_000, "采样数异常偏少");
+                let peak = samples.iter().fold(0.0f32, |a, &b| a.max(b.abs()));
+                println!("peak={peak:.4}");
+                assert!(peak > 0.0, "音频全静音");
+            }
+            Err(e) => panic!("decode_clip 失败: {e}"),
+        }
     }
 }

@@ -16,3 +16,5 @@ YuyinSoundboard/
 # 用户测试音频 / 临时诊断工具
 example/
 src-tauri/examples/test_shortcut.rs
+src-tauri/examples/probe_decode.rs
+src-tauri/examples/list_devices.rs
