@@ -114,7 +114,12 @@ body {
   color: var(--text); padding: 6px 9px; font-family: inherit; font-size: 12px;
 }
 .hotkey-input:focus { outline: none; border-color: var(--accent); }
+.hotkey-input.recording {
+  border-color: var(--accent); background: rgba(91,140,255,.12);
+  box-shadow: 0 0 0 2px rgba(91,140,255,.25); color: #cfe0ff;
+}
 .hotkey-status { font-size: 12px; min-width: 52px; }
+.hotkey-status.recording { color: var(--accent); }
 .hotkey-status.ok { color: var(--success); }
 .hotkey-status.bad { color: var(--danger); }
 

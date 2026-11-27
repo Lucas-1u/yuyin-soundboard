@@ -7,6 +7,7 @@ use audio::AudioEngine;
 use config::AppConfig;
 use state::AppState;
 use tauri::{Manager, Emitter};
+use tauri_plugin_global_shortcut::GlobalShortcutExt;
 
 #[tauri::command]
 fn get_config(state: tauri::State<'_, AppState>) -> AppConfig {
@@ -51,6 +52,18 @@ fn list_devices() -> (Vec<String>, Vec<String>) {
 #[tauri::command]
 fn validate_hotkey(hotkey: String) -> bool {
     hotkey::is_valid(&hotkey)
+}
+
+/// 录制快捷键时先暂停全局热键，避免按下的键立刻触发音效
+#[tauri::command]
+fn suspend_hotkeys(app: tauri::AppHandle) -> Result<(), String> {
+    app.global_shortcut().unregister_all().map_err(|e| e.to_string())
+}
+
+/// 录制结束后恢复所有全局热键
+#[tauri::command]
+fn resume_hotkeys(app: tauri::AppHandle) -> Result<Vec<String>, String> {
+    hotkey::reregister(&app)
 }
 
 #[tauri::command]
@@ -138,6 +151,8 @@ pub fn run() {
             save_config,
             list_devices,
             validate_hotkey,
+            suspend_hotkeys,
+            resume_hotkeys,
             start_engine,
             stop_engine,
             is_running,

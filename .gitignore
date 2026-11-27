@@ -12,3 +12,7 @@ YuyinSoundboard/
 
 # 本地记忆索引
 .memsearch/
+
+# 用户测试音频 / 临时诊断工具
+example/
+src-tauri/examples/test_shortcut.rs

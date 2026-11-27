@@ -108,7 +108,7 @@ function render() {
         <div class="clip-row">
           <label>快捷键</label>
           <input class="hotkey-input" value="${escapeHtml(c.hotkey)}" data-field="hotkey"
-                 placeholder="例如 Ctrl+Alt+1" data-index="${i}" />
+                 placeholder="点击后按键（Esc 取消）" data-index="${i}" readonly />
           <span class="hotkey-status" id="hk-${i}"></span>
         </div>
         <div class="clip-row">
@@ -281,6 +281,10 @@ function bindEvents() {
 
     card.querySelectorAll("[data-field]").forEach((el) => {
       const field = el.dataset.field;
+      if (field === "hotkey") {
+        setupHotkeyRecording(el);
+        return;
+      }
       const handler = async () => {
         let value = el.value;
         if (field === "volume") {
@@ -288,9 +292,6 @@ function bindEvents() {
           card.querySelector(".vol-val").textContent = Number(value).toFixed(2);
         }
         clip[field] = value;
-        if (field === "hotkey") {
-          validateHotkeyInput(el, value);
-        }
         await save();
       };
       el.addEventListener("change", handler);
@@ -310,6 +311,116 @@ function bindEvents() {
   const clipVol = document.getElementById("clip-volume");
   clipVol.oninput = () => { document.getElementById("clip-vol-val").textContent = Number(clipVol.value).toFixed(2); };
   clipVol.onchange = async () => { state.config.clip_volume = Number(clipVol.value); await save(); };
+}
+
+// ===== 快捷键录制：点击输入框后直接按键即可捕获组合键 =====
+const MODIFIER_CODES = new Set([
+  "ControlLeft", "ControlRight", "AltLeft", "AltRight",
+  "ShiftLeft", "ShiftRight", "MetaLeft", "MetaRight", "AltGraph",
+]);
+const UNSUPPORTED_KEYS = new Set([
+  "ContextMenu", "IntlBackslash", "IntlRo", "IntlYen",
+]);
+let recordingInput = null; // 当前正在录制的 input 元素
+
+function keyNameFromEvent(e) {
+  let code = e.code;
+  if (!code || MODIFIER_CODES.has(code)) return null;
+  if (UNSUPPORTED_KEYS.has(code)) return null;
+  // 少数浏览器 code 与 muda 命名差异
+  if (code === "OSLeft" || code === "OSRight") return null;
+  return code;
+}
+
+async function startRecording(el) {
+  if (recordingInput && recordingInput !== el) cancelRecording();
+  recordingInput = el;
+  el.classList.add("recording");
+  el.value = "";
+  el.placeholder = "请按下组合键…";
+  const span = el.parentElement.querySelector(".hotkey-status");
+  if (span) {
+    span.textContent = "● 录制中";
+    span.className = "hotkey-status recording";
+  }
+  try { await invoke("suspend_hotkeys"); } catch (_) {}
+}
+
+function cancelRecording() {
+  if (!recordingInput) return;
+  const el = recordingInput;
+  recordingInput = null;
+  const idx = Number(el.dataset.index);
+  el.value = state.config.clips[idx]?.hotkey || "";
+  el.classList.remove("recording");
+  el.placeholder = "点击后按键（Esc 取消）";
+  const span = el.parentElement.querySelector(".hotkey-status");
+  if (span) validateHotkeyInput(el, el.value);
+  invoke("resume_hotkeys").catch(() => {});
+}
+
+async function finishRecording(el, combo) {
+  recordingInput = null;
+  el.value = combo;
+  el.classList.remove("recording");
+  el.placeholder = "点击后按键（Esc 取消）";
+  const idx = Number(el.dataset.index);
+  state.config.clips[idx].hotkey = combo;
+  if (combo) {
+    await validateHotkeyInput(el, combo);
+    await save();
+    const span = el.parentElement.querySelector(".hotkey-status");
+    const ok = span && span.classList.contains("ok");
+    toast(ok ? `快捷键已设置为 ${combo}` : `快捷键 ${combo} 格式不被支持`, ok ? "success" : "warn");
+  } else {
+    await save();
+    const span = el.parentElement.querySelector(".hotkey-status");
+    if (span) { span.textContent = ""; span.className = "hotkey-status"; }
+    toast("快捷键已清空", "info");
+  }
+  await invoke("resume_hotkeys").catch(() => {});
+}
+
+function setupHotkeyRecording(el) {
+  el.addEventListener("focus", () => startRecording(el));
+  el.addEventListener("blur", () => {
+    // 失焦时若仍在录制（尚未按出完整组合键），视为取消
+    if (recordingInput === el) cancelRecording();
+  });
+  el.addEventListener("keydown", async (e) => {
+    if (recordingInput !== el) return;
+    e.preventDefault();
+    e.stopPropagation();
+
+    if (e.key === "Escape") {
+      cancelRecording();
+      el.blur();
+      return;
+    }
+    if (e.key === "Backspace" && !e.ctrlKey && !e.altKey && !e.shiftKey && !e.metaKey) {
+      // 退格清空：把快捷键置空
+      await finishRecording(el, "");
+      el.blur();
+      return;
+    }
+
+    const mods = [];
+    if (e.ctrlKey) mods.push("Ctrl");
+    if (e.altKey) mods.push("Alt");
+    if (e.shiftKey) mods.push("Shift");
+    if (e.metaKey) mods.push("Super");
+
+    const key = keyNameFromEvent(e);
+    if (!key) {
+      // 只按了修饰键：实时预览
+      el.value = mods.length ? mods.join("+") + " + …" : "请按下组合键…";
+      return;
+    }
+
+    const combo = [...mods, key].join("+");
+    await finishRecording(el, combo);
+    el.blur();
+  });
 }
 
 async function validateHotkeyInput(el, value) {
