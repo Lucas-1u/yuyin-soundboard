@@ -23,6 +23,7 @@ fn save_config(
     config.save()?;
     let mut warnings = Vec::new();
 
+    let old_monitor_device = state.config.lock().monitor_device.clone();
     {
         let mut cfg = state.config.lock();
         *cfg = config.clone();
@@ -35,7 +36,12 @@ fn save_config(
             e.set_mic_volume(config.mic_volume);
             e.set_clip_volume(config.clip_volume);
             e.set_mix_enabled(config.mix_enabled);
+            e.set_monitor_enabled(config.monitor_enabled);
             warnings.extend(e.reload_clips(&config));
+            if old_monitor_device != config.monitor_device {
+                // 监听设备在引擎启动时绑定，运行中改设备需重启引擎才生效
+                warnings.push("监听设备已更换，请点一次「停止」再「启动」使新设备生效".into());
+            }
         }
     }
 
@@ -94,8 +100,15 @@ fn play_clip(id: String, state: tauri::State<'_, AppState>) {
     let cfg = state.config.lock().clone();
     if let Some(clip) = cfg.clips.iter().find(|c| c.id == id) {
         if let Some(e) = state.engine.lock().as_ref() {
-            e.trigger(&clip.id, clip.volume);
+            e.trigger_exclusive(&clip.id, clip.volume, cfg.exclusive);
         }
+    }
+}
+
+#[tauri::command]
+fn stop_playback(state: tauri::State<'_, AppState>) {
+    if let Some(e) = state.engine.lock().as_ref() {
+        e.stop_all();
     }
 }
 
@@ -118,6 +131,22 @@ pub fn run() {
                     }
                     let state = app.state::<AppState>();
                     let cfg = state.config.lock();
+
+                    // 停止热键优先：按一下立刻中止所有正在播放的音效
+                    let is_stop = cfg
+                        .stop_hotkey
+                        .parse::<tauri_plugin_global_shortcut::Shortcut>()
+                        .map(|s| s == *shortcut)
+                        .unwrap_or(false);
+                    if is_stop {
+                        drop(cfg);
+                        if let Some(e) = state.engine.lock().as_ref() {
+                            e.stop_all();
+                        }
+                        let _ = app.emit("clip-stopped", ());
+                        return;
+                    }
+
                     if let Some(clip) = cfg.clips.iter().find(|c| {
                         c.hotkey
                             .parse::<tauri_plugin_global_shortcut::Shortcut>()
@@ -126,9 +155,10 @@ pub fn run() {
                     }) {
                         let id = clip.id.clone();
                         let volume = clip.volume;
+                        let exclusive = cfg.exclusive;
                         drop(cfg);
                         if let Some(e) = state.engine.lock().as_ref() {
-                            e.trigger(&id, volume);
+                            e.trigger_exclusive(&id, volume, exclusive);
                             let _ = app.emit("clip-played", &id);
                         }
                     }
@@ -157,6 +187,7 @@ pub fn run() {
             stop_engine,
             is_running,
             play_clip,
+            stop_playback,
             stop_all,
         ])
         .run(tauri::generate_context!())

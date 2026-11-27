@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 const TARGET_RATE: u32 = 48_000;
 const MIC_RING_MAX: usize = 48_000 * 2 * 2; // 约 0.2 秒立体声
+const MONITOR_RING_MAX: usize = 48_000 * 2 * 2; // 本地监听缓冲，约 0.2 秒立体声
 
 struct ActiveClip {
     samples: Arc<Vec<f32>>,
@@ -19,11 +20,15 @@ struct ActiveClip {
 
 struct EngineState {
     mic_ring: VecDeque<f32>,
+    /// 本地监听缓冲：只放"音效"部分（不含麦克风），避免耳机里听到自己说话产生回声/啸叫
+    monitor_ring: VecDeque<f32>,
     active: Vec<ActiveClip>,
     clips: HashMap<String, Arc<Vec<f32>>>,
     mic_volume: f32,
     clip_volume: f32,
     mix_enabled: bool,
+    /// 本地监听开关
+    monitor_enabled: bool,
 }
 
 /// cpal 的 Stream 内部含 *mut ()，不实现 Send。
@@ -36,6 +41,8 @@ pub struct AudioEngine {
     state: Arc<Mutex<EngineState>>,
     _input: SendStream,
     _output: SendStream,
+    /// 本地监听输出流（扬声器/耳机）。设备不可用时为 None，不影响主功能。
+    _monitor: Option<SendStream>,
 }
 
 /// 列出系统输入/输出设备名
@@ -163,13 +170,22 @@ impl AudioEngine {
         let in_name = input_dev.name().unwrap_or_default();
         let out_name = output_dev.name().unwrap_or_default();
 
+        // 本地监听设备：未指定则用系统默认输出（扬声器/耳机）
+        let monitor_dev = if config.monitor_device.trim().is_empty() {
+            host.default_output_device()
+        } else {
+            find_device(&config.monitor_device, true)
+        };
+
         let state = Arc::new(Mutex::new(EngineState {
             mic_ring: VecDeque::with_capacity(MIC_RING_MAX),
+            monitor_ring: VecDeque::with_capacity(MONITOR_RING_MAX),
             active: Vec::new(),
             clips: HashMap::new(),
             mic_volume: config.mic_volume,
             clip_volume: config.clip_volume,
             mix_enabled: config.mix_enabled,
+            monitor_enabled: config.monitor_enabled,
         }));
 
         // 输入回调：麦克风 → 环形缓冲区
@@ -214,15 +230,33 @@ impl AudioEngine {
                         let mut r = mr * s.mic_volume;
 
                         let clip_volume = s.clip_volume;
+                        let monitor_enabled = s.monitor_enabled;
+                        let mut clip_l = 0.0f32;
+                        let mut clip_r = 0.0f32;
                         if s.mix_enabled && !s.active.is_empty() {
                             for clip in s.active.iter_mut() {
                                 if clip.pos + 1 < clip.samples.len() {
-                                    l += clip.samples[clip.pos] * clip.volume * clip_volume;
-                                    r += clip.samples[clip.pos + 1] * clip.volume * clip_volume;
+                                    let v = clip.samples[clip.pos] * clip.volume * clip_volume;
+                                    let vr = clip.samples[clip.pos + 1] * clip.volume * clip_volume;
+                                    l += v;
+                                    r += vr;
+                                    clip_l += v;
+                                    clip_r += vr;
                                     clip.pos += 2;
                                 }
                             }
                             s.active.retain(|c| c.pos + 1 < c.samples.len());
+                        }
+
+                        // 本地监听缓冲只写音效部分（不含麦克风），避免耳机里听到自己说话产生回声/啸叫
+                        // 每帧都写入（静音帧写 0），保证监听流与主输出按相同速率消费，不会累积延迟
+                        if monitor_enabled {
+                            s.monitor_ring.push_back(clip_l.clamp(-1.0, 1.0));
+                            s.monitor_ring.push_back(clip_r.clamp(-1.0, 1.0));
+                            while s.monitor_ring.len() > MONITOR_RING_MAX {
+                                s.monitor_ring.pop_front();
+                                s.monitor_ring.pop_front();
+                            }
                         }
 
                         frame[0] = l.clamp(-1.0, 1.0);
@@ -236,6 +270,51 @@ impl AudioEngine {
             )
             .map_err(|e| format!("打开输出设备 '{}' 失败: {e}", out_name))?;
 
+        // 本地监听输出流：把 monitor_ring 里的音效送到耳机/扬声器
+        // 监听设备打不开时静默降级（不影响主输出），所以这里只用 eprintln 而不返回 Err
+        let s_mon = state.clone();
+        let mon_cfg = stream_config();
+        let monitor = if let Some(dev) = monitor_dev {
+            let name = dev.name().unwrap_or_else(|_| "未知设备".into());
+            match dev.build_output_stream(
+                &mon_cfg,
+                move |data: &mut [f32], _| {
+                    let mut s = s_mon.lock();
+                    for frame in data.chunks_mut(2) {
+                        let (l, r) = if s.monitor_ring.len() >= 2 {
+                            (
+                                s.monitor_ring.pop_front().unwrap_or(0.0),
+                                s.monitor_ring.pop_front().unwrap_or(0.0),
+                            )
+                        } else {
+                            (0.0, 0.0)
+                        };
+                        frame[0] = l;
+                        if frame.len() > 1 {
+                            frame[1] = r;
+                        }
+                    }
+                },
+                |e| eprintln!("[yuyin] 监听流错误: {e}"),
+                None,
+            ) {
+                Ok(stream) => match stream.play() {
+                    Ok(()) => Some(SendStream(stream)),
+                    Err(e) => {
+                        eprintln!("[yuyin] 启动本地监听设备 '{name}' 失败，已跳过监听: {e}");
+                        None
+                    }
+                },
+                Err(e) => {
+                    eprintln!("[yuyin] 打开本地监听设备 '{name}' 失败，已跳过监听: {e}");
+                    None
+                }
+            }
+        } else {
+            eprintln!("[yuyin] 未找到本地监听设备（默认输出），已跳过监听");
+            None
+        };
+
         input.play().map_err(|e| e.to_string())?;
         output.play().map_err(|e| e.to_string())?;
 
@@ -243,6 +322,7 @@ impl AudioEngine {
             state,
             _input: SendStream(input),
             _output: SendStream(output),
+            _monitor: monitor,
         };
         engine.reload_clips(config);
         Ok(engine)
@@ -264,9 +344,12 @@ impl AudioEngine {
         errs
     }
 
-    /// 触发一个音效（从热键或界面点击调用）
-    pub fn trigger(&self, id: &str, volume: f32) {
+    /// 触发一个音效；exclusive=true 时先停止其他正在播放的音效（切换模式）
+    pub fn trigger_exclusive(&self, id: &str, volume: f32, exclusive: bool) {
         let mut s = self.state.lock();
+        if exclusive {
+            s.active.clear();
+        }
         if let Some(samples) = s.clips.get(id).cloned() {
             s.active.push(ActiveClip {
                 samples,
@@ -290,6 +373,13 @@ impl AudioEngine {
 
     pub fn set_mix_enabled(&self, enabled: bool) {
         self.state.lock().mix_enabled = enabled;
+    }
+
+    /// 运行时切换本地监听开关（清空缓冲避免切换瞬间旧的音效片段被播放）
+    pub fn set_monitor_enabled(&self, enabled: bool) {
+        let mut s = self.state.lock();
+        s.monitor_enabled = enabled;
+        s.monitor_ring.clear();
     }
 
     /// 校验配置里的音效文件是否都能解码

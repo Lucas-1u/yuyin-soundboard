@@ -69,6 +69,8 @@ async function loadAll() {
     if (mic) state.config.mic_device = mic;
     const out = resolveDevice(outputs, state.config.output_device);
     if (out) state.config.output_device = out;
+    const mon = resolveDevice(outputs, state.config.monitor_device);
+    if (mon) state.config.monitor_device = mon;
     state.running = await invoke("is_running");
     render();
   } catch (e) {
@@ -135,6 +137,7 @@ function render() {
         <button id="engine-btn" class="btn-primary ${state.running ? "stop" : ""}">
           ${state.running ? "停止引擎" : "启动引擎"}
         </button>
+        <button id="stop-btn" class="btn-secondary">⏹ 中止</button>
       </div>
     </header>
 
@@ -156,6 +159,29 @@ function render() {
           <input type="checkbox" id="mix-enabled" ${cfg.mix_enabled ? "checked" : ""} />
           <span>启用混音（关闭则只输出麦克风原声）</span>
         </label>
+        <label class="switch-row">
+          <input type="checkbox" id="exclusive" ${cfg.exclusive ? "checked" : ""} />
+          <span>切换模式（按新音效时停止上一个）</span>
+        </label>
+        <label class="switch-row">
+          <input type="checkbox" id="monitor-enabled" ${cfg.monitor_enabled ? "checked" : ""} />
+          <span>本地监听（自己也在耳机里听到音效）</span>
+        </label>
+        <div class="field">
+          <label>监听设备（留空 = 系统默认扬声器/耳机）</label>
+          <select id="monitor-device">${deviceOptions(state.outputs, cfg.monitor_device, true)}</select>
+        </div>
+        <div class="hint">
+          本地监听只播放音效、不混入你的麦克风声音，避免耳机里听到自己说话产生回声/啸叫。
+        </div>
+        <div class="field">
+          <label>中止快捷键（点击后按键录制，停止所有音效）</label>
+          <div style="display:flex;align-items:center;gap:8px">
+            <input class="hotkey-input" value="${escapeHtml(cfg.stop_hotkey)}" data-field="stop-hotkey"
+                   placeholder="点击后按键（Esc 取消）" data-index="-1" readonly />
+            <span class="hotkey-status" id="hk-stop"></span>
+          </div>
+        </div>
         <div class="field">
           <label>麦克风音量 <span class="vol-val" id="mic-vol-val">${Number(cfg.mic_volume).toFixed(2)}</span></label>
           <input type="range" id="mic-volume" min="0" max="2" step="0.05" value="${cfg.mic_volume}" />
@@ -215,6 +241,15 @@ function bindEvents() {
       toast(`操作失败: ${err}`, "error");
     } finally {
       btn.disabled = false;
+    }
+  };
+
+  document.getElementById("stop-btn").onclick = async () => {
+    try {
+      await invoke("stop_playback");
+      toast("已中止当前播放");
+    } catch (err) {
+      toast(`中止失败: ${err}`, "error");
     }
   };
 
@@ -305,6 +340,23 @@ function bindEvents() {
   out.onchange = async () => { state.config.output_device = out.value; await save(); };
   const mix = document.getElementById("mix-enabled");
   mix.onchange = async () => { state.config.mix_enabled = mix.checked; await save(); };
+  const exclusive = document.getElementById("exclusive");
+  exclusive.onchange = async () => { state.config.exclusive = exclusive.checked; await save(); };
+  const monitorEnabled = document.getElementById("monitor-enabled");
+  monitorEnabled.onchange = async () => {
+    state.config.monitor_enabled = monitorEnabled.checked;
+    await save();
+    toast(monitorEnabled.checked ? "本地监听已开启" : "本地监听已关闭");
+  };
+  const monitorDevice = document.getElementById("monitor-device");
+  monitorDevice.onchange = async () => {
+    state.config.monitor_device = monitorDevice.value;
+    await save();
+    if (state.running) toast("监听设备已更换，请点一次「停止」再「启动」生效", "warn");
+  };
+
+  const stopHk = document.querySelector('[data-field="stop-hotkey"]');
+  if (stopHk) setupHotkeyRecording(stopHk);
   const micVol = document.getElementById("mic-volume");
   micVol.oninput = () => { document.getElementById("mic-vol-val").textContent = Number(micVol.value).toFixed(2); };
   micVol.onchange = async () => { state.config.mic_volume = Number(micVol.value); await save(); };
@@ -346,12 +398,21 @@ async function startRecording(el) {
   try { await invoke("suspend_hotkeys"); } catch (_) {}
 }
 
+function getHotkeyByIndex(idx) {
+  return idx === -1 ? (state.config.stop_hotkey || "") : (state.config.clips[idx]?.hotkey || "");
+}
+
+function setHotkeyByIndex(idx, value) {
+  if (idx === -1) state.config.stop_hotkey = value;
+  else state.config.clips[idx].hotkey = value;
+}
+
 function cancelRecording() {
   if (!recordingInput) return;
   const el = recordingInput;
   recordingInput = null;
   const idx = Number(el.dataset.index);
-  el.value = state.config.clips[idx]?.hotkey || "";
+  el.value = getHotkeyByIndex(idx);
   el.classList.remove("recording");
   el.placeholder = "点击后按键（Esc 取消）";
   const span = el.parentElement.querySelector(".hotkey-status");
@@ -365,7 +426,7 @@ async function finishRecording(el, combo) {
   el.classList.remove("recording");
   el.placeholder = "点击后按键（Esc 取消）";
   const idx = Number(el.dataset.index);
-  state.config.clips[idx].hotkey = combo;
+  setHotkeyByIndex(idx, combo);
   if (combo) {
     await validateHotkeyInput(el, combo);
     await save();
@@ -443,6 +504,11 @@ async function validateAllHotkeys() {
     await validateHotkeyInput(input, input.value);
   }
 }
+
+listen("clip-stopped", () => {
+  document.querySelectorAll(".clip-card.playing").forEach((c) => c.classList.remove("playing"));
+  toast("已中止播放");
+});
 
 listen("clip-played", (event) => {
   const card = document.querySelector(`.clip-card[data-id="${event.payload}"]`);

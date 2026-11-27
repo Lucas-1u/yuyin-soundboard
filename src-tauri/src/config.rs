@@ -16,6 +16,14 @@ pub struct AppConfig {
     pub mic_volume: f32,
     /// 音效音量 0.0 - 2.0
     pub clip_volume: f32,
+    /// 切换模式：按下新音效时先停止当前正在播放的音效（默认开启）
+    pub exclusive: bool,
+    /// 全局停止热键（停止当前播放的所有音效）
+    pub stop_hotkey: String,
+    /// 本地监听：把自己播放的音效同时送到耳机/扬声器（不含麦克风，避免回声）
+    pub monitor_enabled: bool,
+    /// 本地监听设备名（空字符串表示系统默认输出设备）
+    pub monitor_device: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -41,6 +49,10 @@ impl Default for AppConfig {
             mix_enabled: true,
             mic_volume: 1.0,
             clip_volume: 1.0,
+            exclusive: true,
+            stop_hotkey: "Ctrl+Alt+0".into(),
+            monitor_enabled: false,
+            monitor_device: String::new(),
         }
     }
 }
